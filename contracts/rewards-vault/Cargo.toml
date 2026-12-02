@@ -18,3 +18,7 @@ cw-storage-plus = "2.0.0"
 schemars = "0.8.22"
 serde = { version = "1.0.228", default-features = false, features = ["derive"] }
 thiserror = "1.0.69"
+
+[dev-dependencies]
+# Only the `schema` example uses this; see contracts/vatom/Cargo.toml for why it is an example.
+cosmwasm-schema = "2.3.3"
