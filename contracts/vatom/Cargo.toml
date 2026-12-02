@@ -1,0 +1,33 @@
+[package]
+name = "vatom"
+version = "0.26.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Cosmos Hub CosmWasm ATOM liquid staking contract"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+library = []
+
+# Only `staking` (native StakingMsg::Delegate/Undelegate) and `cosmwasm_2_0`
+# (CosmosMsg::Any for the Hub-local x/liquid and tokenfactory messages that have
+# no typed CosmWasm equivalent) are required. The `stargate` feature pulled in
+# IBC/governance message support this Hub-local contract never emits, so it has
+# been dropped to shrink the trusted surface.
+[dependencies]
+cosmwasm-std = { version = "2.3.3", features = ["staking", "cosmwasm_2_0"] }
+cw-storage-plus = "2.0.0"
+prost = "0.9.0"
+schemars = "0.8.22"
+serde = { version = "1.0.228", default-features = false, features = ["derive"] }
+thiserror = "1.0.69"
+
+[dev-dependencies]
+cosmwasm-std = { version = "2.3.3", features = ["staking", "cosmwasm_2_0"] }
+# Only the `schema` example uses this. Kept a *dev*-dependency, and the generator an
+# example rather than a bin, so it can never be linked into the contract — the same
+# reason the `stargate` feature was dropped above.
+cosmwasm-schema = "2.3.3"

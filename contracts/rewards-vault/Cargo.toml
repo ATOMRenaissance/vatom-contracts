@@ -1,0 +1,20 @@
+[package]
+name = "rewards-vault"
+version = "0.4.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Rewards sink for the vATOM liquid staking contract: receives staking-reward withdrawals so the main contract's bank account holds only unbonded proceeds"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+library = []
+
+[dependencies]
+cosmwasm-std = "2.3.3"
+cw-storage-plus = "2.0.0"
+schemars = "0.8.22"
+serde = { version = "1.0.228", default-features = false, features = ["derive"] }
+thiserror = "1.0.69"

@@ -1,0 +1,20 @@
+[alias]
+wasm = "build --release --lib --target wasm32-unknown-unknown"
+unit-test = "test --lib --offline"
+schema = "run --example schema"   # emits JSON schemas into ./schema
+
+[target.wasm32-unknown-unknown]
+# CosmWasm host functions (db_read, addr_validate, secp256k1_verify, ...) are
+# provided by the wasmvm runtime, so they stay as wasm imports rather than being
+# resolved at link time. `-s` strips debug info to keep the artifact small.
+#
+# The `target-feature` opt-outs matter for deployability, not size: recent rustc
+# enables these wasm proposals by default for `wasm32-unknown-unknown`, and
+# wasmvm's static validation rejects a module that uses them —
+# `MsgStoreCode` fails with "bulk memory support is not enabled". Keep them
+# disabled so `cargo wasm` produces an artifact Gaia will actually accept.
+rustflags = [
+  "-C", "link-arg=-s",
+  "-C", "link-arg=--allow-undefined",
+  "-C", "target-feature=-bulk-memory,-sign-ext,-reference-types,-multivalue,-nontrapping-fptoint",
+]

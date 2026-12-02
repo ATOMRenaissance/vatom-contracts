@@ -1,0 +1,13 @@
+# Workspace root. The contracts themselves live under `contracts/`, which is the layout the
+# CosmWasm optimizer images expect: they enumerate workspace members and build each one that
+# produces a cdylib. With the contract *as* the root package the optimizer found no members to
+# build and emitted nothing, which is why this is shaped the way it is.
+[workspace]
+members = ["contracts/*"]
+resolver = "2"
+
+# Release profile lives here because cargo only honours `[profile]` at the workspace root and
+# warns that a member's copy is ignored. These settings are what make the wasm small and
+# deterministic, so they have to be in effect for every contract in the workspace.
+[profile.release]
+overflow-checks = true
