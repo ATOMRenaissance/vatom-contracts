@@ -1,0 +1,21 @@
+name = "vatom-extracted"
+defaultTargets = ["VatomMath", "VatomMathSpec"]
+
+# Aeneas's Lean library (and through it Mathlib), pinned to the commit used to generate the code.
+[[require]]
+name = "aeneas"
+git = "https://github.com/AeneasVerif/aeneas"
+rev = "bdd300bddcc9704c6c46273d38478ed30af1c5f3"
+subDir = "backends/lean"
+
+# The hand-written model in formal/, so Bridge.lean can tie the code to it.
+[[require]]
+name = "vatom-formal"
+path = ".."
+
+[[lean_lib]]
+name = "VatomMath"
+
+[[lean_lib]]
+name = "VatomMathSpec"
+roots = ["VatomMath.Spec", "VatomMath.Bridge"]

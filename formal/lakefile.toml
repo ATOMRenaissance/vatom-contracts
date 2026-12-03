@@ -1,0 +1,5 @@
+name = "vatom-formal"
+defaultTargets = ["Vatom"]
+
+[[lean_lib]]
+name = "Vatom"

@@ -1,0 +1,4 @@
+.lake/
+*.llbc
+build.log
+lake-update.log

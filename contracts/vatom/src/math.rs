@@ -496,7 +496,7 @@ mod tests {
         }
     }
 
-    /// Gemini H-04 (2026-12-02). Over the whole `u128` range, `mul_div` returns exactly what
+    /// Over the whole `u128` range, `mul_div` returns exactly what
     /// 256-bit `multiply_ratio` does whenever that fits — including a heavily impaired batch's
     /// units (~10^21 and growing) times a payout ratio up to 1.0, and units joining such a batch.
     #[test]

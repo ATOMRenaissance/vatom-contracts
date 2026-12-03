@@ -17,6 +17,15 @@ CosmWasm contracts for vATOM, liquid staking for ATOM on the Cosmos Hub.
 vatom was instantiated at 0.26.0 (code 860, tag `v0.26.0`) and migrated to 0.28.0 (code 863).
 `src/math.rs` holds every value-moving formula as a pure function.
 
+## Formal verification
+
+`formal/` holds machine-checked Lean 4 proofs. Every value-moving formula in `src/math.rs` is
+translated to Lean mechanically (Charon/Aeneas) and proved correct and panic-free against that
+translation; whole-contract properties (conservation of funds, claim solvency, the exchange rate
+never falling except by a slash) are proved of a hand-written model. **Read the trust boundary at
+the top of [`formal/README.md`](formal/README.md) before relying on any of it**: the translation
+tool is trusted, the message handlers are not extracted, and none of this replaces an audit.
+
 ## Reproducing the build
 
 ```sh
