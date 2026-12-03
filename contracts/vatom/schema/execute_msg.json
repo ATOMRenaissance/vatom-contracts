@@ -126,7 +126,7 @@
       "additionalProperties": false
     },
     {
-      "description": "Send the vault's whole balance of one non-ATOM denom to the community pool.\n\nOn the Hub, a delegation to a validator that validates consumer chains also earns their tokens (`ibc/…`), and every reward withdrawal pays them into the vault with the ATOM. Nothing else here can move them: every other vault path is ATOM-only. Permissionless, allowed while paused (so it can run before a vault rotation, which leaves them behind), and the destination is fixed. ATOM is refused: it belongs to holders.",
+      "description": "Send the vault's whole balance of one non-ATOM denom to the community pool.\n\nOn the Hub, a delegation to a validator that validates consumer chains also earns their tokens (`ibc/…`), and every reward withdrawal pays them into the vault with the ATOM. Nothing else here can move them: every other vault path is ATOM-only. Permissionless, allowed while paused (so it can run before a vault rotation, which leaves them behind), and the destination is fixed. ATOM is refused: it belongs to holders.\n\n`vault` names a vault this contract was bound to before (a rotation leaves foreign denoms behind, and the old address can still be credited); omit it for the current vault.",
       "type": "object",
       "required": [
         "sweep_foreign_rewards"
@@ -140,6 +140,13 @@
           "properties": {
             "denom": {
               "type": "string"
+            },
+            "vault": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "additionalProperties": false

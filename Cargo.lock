@@ -1041,7 +1041,7 @@ checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
 
 [[package]]
 name = "vatom"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "cosmwasm-schema",
  "cosmwasm-std",

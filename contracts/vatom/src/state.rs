@@ -336,3 +336,17 @@ pub(crate) const UNBONDING_ENTRIES: Map<String, u32> = Map::new("unbonding_entri
 /// read may only be credited to this batch while no *other* in-flight batch has
 /// had an entry complete (`MultipleMaturedBatches`).
 pub(crate) const PROCESSED_UNFINALIZED: Map<(u64, u64), ()> = Map::new("unbond_matured_queue");
+
+/// Certifies that every batch in `PROCESSED_UNFINALIZED` stores its first possible arrival in
+/// the format 0.23.0 introduced (the processing time, not a forecast maturity).
+///
+/// Set at instantiate, and at a migration that finds the queue empty. Its absence means the
+/// queue's provenance is unknown: an instance may have passed through 0.23–0.27 from a
+/// pre-0.23 pool with processed batches still pending, and the stored version alone cannot show
+/// that. `migrate` refuses while it is absent and the queue is not empty.
+pub(crate) const PENDING_QUEUE_FORMAT_V023: Item<bool> = Item::new("pending_queue_format_v023");
+
+/// Vaults this contract was bound to before the current one. A retired vault is still owned by
+/// this contract, so it can still be swept; `SweepForeignRewards` uses that to clear non-ATOM
+/// rewards left behind at a rotation, or credited to the old address afterwards.
+pub(crate) const RETIRED_VAULTS: Map<&Addr, ()> = Map::new("retired_vaults");

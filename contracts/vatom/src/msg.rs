@@ -103,8 +103,13 @@ pub enum ExecuteMsg {
     /// Nothing else here can move them: every other vault path is ATOM-only. Permissionless,
     /// allowed while paused (so it can run before a vault rotation, which leaves them behind),
     /// and the destination is fixed. ATOM is refused: it belongs to holders.
+    ///
+    /// `vault` names a vault this contract was bound to before (a rotation leaves foreign denoms
+    /// behind, and the old address can still be credited); omit it for the current vault.
     SweepForeignRewards {
         denom: String,
+        #[serde(default)]
+        vault: Option<String>,
     },
     /// Re-price the pool against the contract's live total delegation, lowering the
     /// pool (and the exchange rate) to reflect any slashing. Permissionless; a

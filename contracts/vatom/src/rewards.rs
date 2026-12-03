@@ -91,7 +91,29 @@ pub(crate) fn execute_compound(
     let mut response = Response::new();
     let mut last_index = start_after;
     let mut count = 0usize;
+    let mut skipped = 0usize;
     for (index, (validator, _)) in delegations.iter().enumerate().skip(start).take(limit) {
+        last_index = Some(index as u32);
+        // Below `MIN_COMPOUND_REWARD` the withdrawal would mostly feed the community pool through
+        // the SDK's rounding, so leave it to accrue. If the query is refused, withdraw anyway:
+        // that is the behavior before this check, and costs at most the rounding it avoids.
+        let accrued = deps
+            .querier
+            .query_delegation_rewards(env.contract.address.as_str(), validator.as_str())
+            .ok()
+            .map(|coins| {
+                coins
+                    .iter()
+                    .filter(|c| c.denom == config.atom_denom)
+                    .map(|c| c.amount.to_uint_floor())
+                    .fold(cosmwasm_std::Uint256::zero(), |a, b| a.saturating_add(b))
+            });
+        if let Some(accrued) = accrued {
+            if accrued < cosmwasm_std::Uint256::from(MIN_COMPOUND_REWARD) {
+                skipped += 1;
+                continue;
+            }
+        }
         // reply_on_error so a single un-withdrawable validator (e.g. tombstoned /
         // removed) is isolated and swallowed in `reply` rather than aborting the
         // whole compound call. Successful withdrawals fire no reply.
@@ -99,7 +121,6 @@ pub(crate) fn execute_compound(
             withdraw_reward_msg(validator),
             REPLY_COMPOUND_BASE + index as u64,
         ));
-        last_index = Some(index as u32);
         count += 1;
     }
 
@@ -107,6 +128,7 @@ pub(crate) fn execute_compound(
         attr("action", "compound"),
         attr("caller", info.sender),
         attr("validators", count.to_string()),
+        attr("skipped_below_minimum", skipped.to_string()),
     ];
     if let Some(last_index) = last_index {
         attrs.push(attr("last_validator_index", last_index.to_string()));
@@ -141,7 +163,7 @@ pub(crate) fn execute_restake_rewards(
     // (zero), so a fresh fold starts cleanly. Rewards simply accumulate in the
     // vault until then; they are not lost.
     let state = STATE.load(deps.storage)?;
-    if !unvested_rewards(&state, now).is_zero() {
+    if !unvested_rewards(&state, now)?.is_zero() {
         return Err(ContractError::RewardVestingActive);
     }
     // With no receipts outstanding there is nobody for a fold to vest to, and folding anyway
@@ -262,15 +284,25 @@ pub(crate) fn execute_sweep_foreign_rewards(
     deps: DepsMut,
     info: MessageInfo,
     denom: String,
+    vault: Option<String>,
 ) -> Result<Response, ContractError> {
     let config = CONFIG.load(deps.storage)?;
     if denom == config.atom_denom {
         return Err(ContractError::NotAForeignDenom(denom));
     }
-    let vault = config
-        .rewards_vault
-        .clone()
-        .ok_or(ContractError::RewardsVaultNotSet)?;
+    let vault = match vault {
+        None => config
+            .rewards_vault
+            .clone()
+            .ok_or(ContractError::RewardsVaultNotSet)?,
+        Some(addr) => {
+            let addr = deps.api.addr_validate(&addr)?;
+            if !RETIRED_VAULTS.has(deps.storage, &addr) {
+                return Err(ContractError::NotARetiredVault(addr.to_string()));
+            }
+            addr
+        }
+    };
     let amount = deps.querier.query_balance(vault.as_str(), &denom)?.amount;
     if amount.is_zero() {
         return Err(ContractError::ZeroAmount);
@@ -280,6 +312,7 @@ pub(crate) fn execute_sweep_foreign_rewards(
         .add_attributes([
             attr("action", "sweep_foreign_rewards"),
             attr("caller", info.sender),
+            attr("vault", vault),
             attr("denom", denom),
             attr("amount", amount),
         ]))

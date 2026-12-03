@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::consts::*;
 use crate::error::ContractError;
 use crate::helpers::*;
+use crate::math;
 use crate::proto::*;
 use crate::state::*;
 
@@ -104,13 +105,11 @@ pub(crate) fn execute_redeem(
     // requests already in the batch. `max(1)`: if the existing backing has been written off
     // entirely, the newcomer's units dwarf the old ones and they share under 1 uatom of it.
     let units_before = batch.units();
-    let units = if units_before.is_zero() {
-        atom_due
-    } else {
-        atom_due
-            .checked_multiply_ratio(units_before, batch.backing.max(Uint128::one()))
-            .map_err(|_| ContractError::Overflow)?
-    };
+    let units = Uint128::new(ov(math::join_units(
+        atom_due.u128(),
+        units_before.u128(),
+        batch.backing.u128(),
+    ))?);
     batch.total_units = Some(checked_add(units_before, units)?);
     batch.total_atom = checked_add(batch.total_atom, atom_due)?;
     batch.backing = checked_add(batch.backing, atom_due)?;
@@ -239,19 +238,16 @@ pub(crate) fn execute_process_unbond_batch(
     let delegated_sum: Uint128 = delegations
         .iter()
         .try_fold(Uint128::zero(), |acc, (_, d)| checked_add(acc, *d))?;
-    let combined = checked_add(state.total_pooled_atom, batch.backing)?;
-    let effective = delegated_sum.min(combined);
-    // The batch's slash-adjusted backing (and what we'll undelegate). `combined` is
-    // only zero if both pool and batch are zero, which can't happen here (batch
-    // total_atom > 0 implies backing > 0).
-    let batch_undelegate = if combined.is_zero() {
-        Uint128::zero()
-    } else {
-        batch.backing.multiply_ratio(effective, combined)
-    };
-    // The pool keeps the remainder of the live backing; this folds slash
-    // recognition into processing so the pool can never be left over-credited.
-    state.total_pooled_atom = checked_sub(effective, batch_undelegate)?;
+    let (pooled_after, batch_undelegate) = ov(math::process_split(
+        state.total_pooled_atom.u128(),
+        batch.backing.u128(),
+        delegated_sum.u128(),
+    ))?;
+    let batch_undelegate = Uint128::new(batch_undelegate);
+    // The batch undelegates its slash-adjusted backing and the pool keeps the remainder of
+    // the live delegation, so slash recognition is folded into processing and the pool can
+    // never be left over-credited.
+    state.total_pooled_atom = Uint128::new(pooled_after);
 
     // A zero undelegation (only when the batch's backing has been slashed to nothing)
     // emits no `MsgUndelegate`; the batch still moves to Unbonding and finalizes at a
@@ -497,32 +493,14 @@ pub(crate) fn split_undelegation(
     delegations: &[(String, Uint128)],
     amount: Uint128,
 ) -> Result<Vec<(String, Uint128)>, ContractError> {
-    let total: Uint128 = delegations
-        .iter()
-        .try_fold(Uint128::zero(), |acc, (_, d)| checked_add(acc, *d))?;
-    if total.is_zero() {
+    let caps: Vec<u128> = delegations.iter().map(|(_, d)| d.u128()).collect();
+    if caps.iter().all(|d| *d == 0) {
         return Err(ContractError::InsufficientLiquidity);
     }
-    let to_undelegate = amount.min(total);
-
-    // Floored proportional shares, then place the leftover where there's room.
-    let mut shares: Vec<Uint128> = delegations
-        .iter()
-        .map(|(_, delegated)| to_undelegate.multiply_ratio(*delegated, total))
+    let shares: Vec<Uint128> = ov(math::split(&caps, amount.u128()))?
+        .into_iter()
+        .map(Uint128::new)
         .collect();
-    let allocated = shares
-        .iter()
-        .try_fold(Uint128::zero(), |acc, s| checked_add(acc, *s))?;
-    let mut remainder = checked_sub(to_undelegate, allocated)?;
-    for (index, (_, delegated)) in delegations.iter().enumerate() {
-        if remainder.is_zero() {
-            break;
-        }
-        let spare = checked_sub(*delegated, shares[index])?;
-        let add = spare.min(remainder);
-        shares[index] = checked_add(shares[index], add)?;
-        remainder = checked_sub(remainder, add)?;
-    }
 
     let out = delegations
         .iter()
@@ -785,10 +763,11 @@ pub(crate) fn execute_admin_finalize_unbond_batches(
         // Capped at what this batch actually undelegated, so a generous effect on one
         // batch cannot reach past its own obligation.
         // The effect is per batch unit, exactly as `apply_finalization` records it.
-        let requested = batch
-            .units()
-            .mul_floor(finalization.slashing_effect)
-            .min(batch.backing);
+        let requested = Uint128::new(ov(math::pay(
+            batch.units().u128(),
+            finalization.slashing_effect.atomics().u128(),
+        ))?)
+        .min(batch.backing);
         // A forecast maturity cannot tell a slash apart from ATOM that
         // has not landed yet, so crediting less than the full backing
         // needs to be deliberate. This looks only at the batch's own
@@ -888,27 +867,17 @@ pub(crate) fn execute_admin_finalize_unbond_batches(
             .zip(&caps)
             .map(|((_, _, requested, _), cap)| cap.saturating_sub(*requested))
             .collect();
-        let room = headroom
-            .iter()
-            .try_fold(Uint128::zero(), |acc, h| checked_add(acc, *h))?;
-        let mut given = Uint128::zero();
-        for (entry, h) in plan.iter_mut().zip(&headroom) {
-            let share = excess.multiply_ratio(*h, room);
-            entry.2 = checked_add(entry.2, share)?;
-            given = checked_add(given, share)?;
-        }
-        // Flooring leaves fewer than one uatom per batch; hand it out in order, within caps.
-        let mut left = checked_sub(excess, given)?;
-        for (entry, cap) in plan.iter_mut().zip(&caps) {
-            if left.is_zero() {
-                break;
+        // Proportional to each batch's headroom, rounding remainder in order, each within its
+        // own cap: the same split as `split_undelegation` (`math::split`).
+        let caps_left: Vec<u128> = headroom.iter().map(|h| h.u128()).collect();
+        if caps_left.iter().any(|h| *h != 0) {
+            let shares = ov(math::split(&caps_left, excess.u128()))?;
+            topped_up = Uint128::zero();
+            for (entry, share) in plan.iter_mut().zip(shares) {
+                entry.2 = checked_add(entry.2, Uint128::new(share))?;
+                topped_up = checked_add(topped_up, Uint128::new(share))?;
             }
-            let spare = cap.saturating_sub(entry.2);
-            let extra = spare.min(left);
-            entry.2 = checked_add(entry.2, extra)?;
-            left = checked_sub(left, extra)?;
         }
-        topped_up = checked_sub(excess, left)?;
         total_requested = checked_add(total_requested, topped_up)?;
     }
 
@@ -1080,11 +1049,7 @@ fn apply_finalization(
     // slash touched while it was open, units are face ATOM and this is the familiar
     // `realized / total_atom`.
     let units = batch.units();
-    let effect = if units.is_zero() {
-        Decimal::one()
-    } else {
-        Decimal::from_ratio(realized, units)
-    };
+    let effect = Decimal::raw(ov(math::ratio(realized.u128(), units.u128()))?);
 
     let validators: Vec<String> = UNBOND_BATCH_VALIDATORS
         .prefix(batch_id)
@@ -1173,7 +1138,7 @@ pub(crate) fn execute_claim(
         },
         &withdrawal,
         effect,
-    );
+    )?;
     batch.unclaimed_atom = checked_sub(batch.unclaimed_atom, payout)?;
     withdrawal.claimed = true;
     // Record what was actually transferred. The batch-derived inputs to `claim_payout` move as

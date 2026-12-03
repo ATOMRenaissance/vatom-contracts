@@ -6,13 +6,14 @@
 use cosmwasm_std::entry_point;
 use cosmwasm_std::{
     attr, to_json_binary, Attribute, Binary, Decimal, Deps, DepsMut, Env, MessageInfo, Order,
-    Reply, Response, StdResult, Uint128,
+    Reply, Response, StdError, StdResult, Uint128,
 };
 use cw_storage_plus::Bound;
 
 use crate::consts::*;
 use crate::error::ContractError;
 use crate::helpers::*;
+use crate::math;
 use crate::msg::*;
 use crate::proto::*;
 use crate::state::*;
@@ -143,6 +144,8 @@ pub fn instantiate(
         rewards_vault: None,
         deposit_cap: msg.deposit_cap,
     };
+    // A fresh instance writes every pending batch in the current format.
+    PENDING_QUEUE_FORMAT_V023.save(deps.storage, &true)?;
     set_contract_version(deps.storage)?;
     CONFIG.save(deps.storage, &config)?;
     STATE.save(
@@ -254,12 +257,6 @@ pub fn migrate(deps: DepsMut, env: Env, _msg: MigrateMsg) -> Result<Response, Co
     // denominator both share-inflation routes need. An empty pool is fine: its next deposit
     // locks.
     //
-    // Nor may it carry processed, unsettled batches. Before 0.23.0 a batch whose undelegation
-    // reply reported no completion time stored its *forecast* maturity as its first possible
-    // arrival; 0.23.0 stores the processing time, and both settlement routes rely on that. A
-    // legacy value would let governed settlement leave a batch out of the set while its ATOM
-    // is already in the bank, and would delay the batch's own settlement by a second period.
-    // Settle them on the old code first. Finalized-but-unclaimed withdrawals are unaffected.
     if from < LOCKED_SUPPLY_SINCE {
         let supply = STATE.load(deps.storage)?.total_receipt_supply;
         if !supply.is_zero() {
@@ -267,12 +264,31 @@ pub fn migrate(deps: DepsMut, env: Env, _msg: MigrateMsg) -> Result<Response, Co
                 supply: supply.to_string(),
             });
         }
+    }
+
+    // Nor may it carry processed, unsettled batches whose timestamps might be in the old format.
+    // Before 0.23.0 a batch whose undelegation reply reported no completion time stored its
+    // *forecast* maturity as its first possible arrival; 0.23.0 stores the processing time, and
+    // both settlement routes rely on that. A legacy value would let governed settlement leave a
+    // batch out of the set while its ATOM is already in the bank, and would delay the batch's
+    // own settlement by a second period.
+    //
+    // The version being migrated *from* cannot show which format the queue holds: a pre-0.23
+    // pool migrated through 0.23–0.27 (which did not check) can still carry legacy entries. So
+    // the format is certified by a marker, set at instantiate, or here once the queue is seen
+    // empty. Without it, the queue must be settled on the current code first. Finalized but
+    // unclaimed withdrawals are unaffected.
+    if !PENDING_QUEUE_FORMAT_V023
+        .may_load(deps.storage)?
+        .unwrap_or(false)
+    {
         let unsettled = PROCESSED_UNFINALIZED
             .keys(deps.storage, None, None, Order::Ascending)
             .count();
         if unsettled > 0 {
             return Err(ContractError::LegacyBatchesUnsettled { count: unsettled });
         }
+        PENDING_QUEUE_FORMAT_V023.save(deps.storage, &true)?;
     }
 
     set_contract_version(deps.storage)?;
@@ -336,8 +352,8 @@ pub fn execute(
         ExecuteMsg::SweepOrphanedRewards {} => {
             rewards::execute_sweep_orphaned_rewards(deps, env, info)
         }
-        ExecuteMsg::SweepForeignRewards { denom } => {
-            rewards::execute_sweep_foreign_rewards(deps, info, denom)
+        ExecuteMsg::SweepForeignRewards { denom, vault } => {
+            rewards::execute_sweep_foreign_rewards(deps, info, denom, vault)
         }
         ExecuteMsg::Reconcile {} => rewards::execute_reconcile(deps, env, info),
         ExecuteMsg::ProcessUnbondBatch {} => unbond::execute_process_unbond_batch(deps, env, info),
@@ -494,6 +510,8 @@ fn withdrawal_info(
         batch
             .slashing_effect
             .map(|effect| claim_payout(&batch, &withdrawal, effect))
+            .transpose()
+            .map_err(|e| StdError::generic_err(e.to_string()))?
     };
     Ok(WithdrawalInfo {
         claimable_at: batch.claimable_at,
@@ -570,12 +588,12 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
             // Use the vesting-adjusted basis, so the quoted rate matches the rate
             // mint/redeem actually apply (unvested rewards are excluded until they
             // vest in).
-            let basis = effective_pooled_atom(&state, env.block.time.seconds());
-            let atom_per_vatom = if state.total_receipt_supply.is_zero() {
-                Decimal::one()
-            } else {
-                Decimal::from_ratio(basis, state.total_receipt_supply)
-            };
+            let basis = effective_pooled_atom(&state, env.block.time.seconds())
+                .map_err(|e| StdError::generic_err(e.to_string()))?;
+            let atom_per_vatom = Decimal::raw(
+                math::ratio(basis.u128(), state.total_receipt_supply.u128())
+                    .ok_or_else(|| StdError::generic_err("exchange rate overflows u128"))?,
+            );
             to_json_binary(&ExchangeRateResponse { atom_per_vatom })
         }
     }

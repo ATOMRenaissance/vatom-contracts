@@ -122,6 +122,15 @@ pub(crate) const MAX_DELEGATIONS_PER_DEPOSIT: usize = 5;
 pub(crate) const GRPC_QUERY_VALIDATOR: &str = "/cosmos.staking.v1beta1.Query/Validator";
 /// `cosmos.staking.v1beta1.BondStatus::BOND_STATUS_BONDED`.
 pub(crate) const BOND_STATUS_BONDED: i32 = 3;
+/// Accrued ATOM below which `Compound` leaves a validator's rewards in place.
+///
+/// The Cosmos SDK pays a withdrawal in whole base units and sends the fractional remainder to the
+/// community pool, so every withdrawal loses up to one uatom. Withdrawing a tiny accrual — which
+/// anyone can trigger, since `Compound` is permissionless — mostly hands it to the pool. At 1,000
+/// uatom the rounding is at most 0.1% of what is withdrawn. Rewards below it keep accruing and
+/// are collected by a later call, or automatically when the delegation next changes.
+pub(crate) const MIN_COMPOUND_REWARD: u128 = 1_000;
+
 /// Sanity ceiling on the configurable unbonding period (~60 days) so a fat finger
 /// cannot lock claims indefinitely.
 pub(crate) const MAX_UNBONDING_PERIOD_SECONDS: u64 = 60 * 60 * 24 * 60;

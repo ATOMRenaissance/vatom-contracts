@@ -8,6 +8,7 @@ use prost::Message;
 
 use crate::consts::*;
 use crate::error::ContractError;
+use crate::math;
 use crate::proto::{delegate_msg, QueryValidatorRequest, QueryValidatorResponse};
 use crate::state::*;
 
@@ -214,30 +215,27 @@ pub(crate) fn one_coin(info: &MessageInfo, denom: &str) -> Result<Uint128, Contr
 /// Reward lump not yet recognized into the exchange rate: the still-locked fraction
 /// of `vesting_rewards`, decreasing linearly to zero over `REWARD_VESTING_SECONDS`.
 /// (xERC4626 "locked profit" — see `State`.)
-pub(crate) fn unvested_rewards(state: &State, now: u64) -> Uint128 {
-    if state.vesting_rewards.is_zero() {
-        return Uint128::zero();
-    }
-    let end = state
-        .vesting_started_at
-        .saturating_add(REWARD_VESTING_SECONDS);
-    if now >= end {
-        return Uint128::zero();
-    }
-    let remaining = (end - now).min(REWARD_VESTING_SECONDS);
-    state
-        .vesting_rewards
-        .multiply_ratio(remaining, REWARD_VESTING_SECONDS)
+pub(crate) fn unvested_rewards(state: &State, now: u64) -> Result<Uint128, ContractError> {
+    // The product is the lump times at most a day of seconds, so it cannot leave `u128` for any
+    // real amount. Were it ever to, the call fails rather than guess: either guess moves the rate,
+    // and a lower rate over-mints for depositors as surely as a higher one overpays redeemers.
+    Ok(Uint128::new(ov(math::unvested(
+        state.vesting_rewards.u128(),
+        state.vesting_started_at,
+        now,
+        REWARD_VESTING_SECONDS,
+    ))?))
 }
 
 /// Pooled ATOM recognized by the exchange rate now: real backing minus the reward
 /// lump still vesting in. The rate (`mint_amount` / `atom_for_receipt` / the
 /// `ExchangeRate` query) is driven by this, not the raw `total_pooled_atom`, so a
 /// reward fold raises it gradually instead of in a single step.
-pub(crate) fn effective_pooled_atom(state: &State, now: u64) -> Uint128 {
-    state
-        .total_pooled_atom
-        .saturating_sub(unvested_rewards(state, now))
+pub(crate) fn effective_pooled_atom(state: &State, now: u64) -> Result<Uint128, ContractError> {
+    Ok(Uint128::new(math::effective(
+        state.total_pooled_atom.u128(),
+        unvested_rewards(state, now)?.u128(),
+    )))
 }
 
 /// Re-price `total_pooled_atom` (and the open batch's backing) against the contract's live
@@ -285,29 +283,26 @@ pub(crate) fn reconcile_pool_against(
         .try_fold(Uint128::zero(), |acc, (_, amount)| {
             checked_add(acc, *amount)
         })?;
-    let combined = checked_add(state.total_pooled_atom, backing)?;
     // Only ever downward: rewards enter the rate through the vesting path alone, so an
-    // increase here would be an unvested rate jump.
-    if delegated >= combined || combined.is_zero() {
+    // increase here would be an unvested rate jump. The still-vesting lump is real delegated
+    // backing inside the pool, so it is slashed too. See `math::reconcile`.
+    let r = ov(math::reconcile(
+        state.total_pooled_atom.u128(),
+        backing.u128(),
+        delegated.u128(),
+        state.vesting_rewards.u128(),
+    ))?;
+    if r.slashed == 0 {
         return Ok(Uint128::zero());
     }
-    let slashed = checked_sub(combined, delegated)?;
-
-    let old_pooled = state.total_pooled_atom;
-    let new_backing = backing.multiply_ratio(delegated, combined);
-    state.total_pooled_atom = checked_sub(delegated, new_backing)?;
+    state.total_pooled_atom = Uint128::new(r.pooled);
+    state.vesting_rewards = Uint128::new(r.vesting);
     if let Some(batch) = batch.as_mut() {
-        batch.backing = new_backing;
+        batch.backing = Uint128::new(r.backing);
         UNBOND_BATCHES.save(storage, batch.id, batch)?;
     }
-    // The still-vesting lump is real delegated backing inside the pool, so it is slashed too.
-    if !state.vesting_rewards.is_zero() && !old_pooled.is_zero() {
-        state.vesting_rewards = state
-            .vesting_rewards
-            .multiply_ratio(state.total_pooled_atom, old_pooled);
-    }
     STATE.save(storage, &state)?;
-    Ok(slashed)
+    Ok(Uint128::new(r.slashed))
 }
 
 pub(crate) fn mint_amount(
@@ -336,16 +331,18 @@ pub(crate) fn mint_amount(
         }
         return Ok(atom_amount);
     }
-    let basis = effective_pooled_atom(&state, now);
+    let basis = effective_pooled_atom(&state, now)?;
     // With supply outstanding, a zero recognized basis is an inconsistent state
     // (only reachable via a catastrophic slash). Refuse rather than silently minting
     // 1:1 against real-but-unrecognized backing (an inflation mispricing).
     if basis.is_zero() {
         return Err(ContractError::ZeroBacking);
     }
-    atom_amount
-        .checked_multiply_ratio(state.total_receipt_supply, basis)
-        .map_err(|_| ContractError::Overflow)
+    Ok(Uint128::new(ov(math::mint(
+        atom_amount.u128(),
+        state.total_receipt_supply.u128(),
+        basis.u128(),
+    ))?))
 }
 
 pub(crate) fn atom_for_receipt(
@@ -366,10 +363,12 @@ pub(crate) fn atom_for_receipt(
     // recorded supply never reaches zero anyway; an exit during vesting
     // forfeits the unvested part to whoever holds on, like every other
     // exit.
-    let basis = effective_pooled_atom(&state, now);
-    receipt
-        .checked_multiply_ratio(basis, state.total_receipt_supply)
-        .map_err(|_| ContractError::Overflow)
+    let basis = effective_pooled_atom(&state, now)?;
+    Ok(Uint128::new(ov(math::redeem_due(
+        receipt.u128(),
+        basis.u128(),
+        state.total_receipt_supply.u128(),
+    ))?))
 }
 
 /// Which configured validators can take new stake right now: bonded and not jailed.
@@ -471,82 +470,68 @@ pub(crate) fn allocate(
         after = checked_add(after, held(&v.address))?;
     }
 
-    // Always-included validators take their weight share of this deposit off the top.
-    let mut fixed: Vec<(usize, Uint128)> = Vec::new();
-    for (i, v) in picked.iter().filter(|(_, v)| v.always_include) {
-        fixed.push((*i, amount.multiply_ratio(v.weight_bps, total_weight)));
-    }
-    let fixed_total = fixed
+    // Always-included validators take their weight share of this deposit off the top; the rest
+    // goes to the validators furthest below target. Choosing them is done here; every amount is
+    // computed by `math::allocate_amounts`, whose exactness is proved in `formal/`.
+    let fixed_idx: Vec<usize> = picked
         .iter()
-        .try_fold(Uint128::zero(), |acc, (_, a)| checked_add(acc, *a))?;
-    let slots = MAX_DELEGATIONS_PER_DEPOSIT - fixed.len();
+        .filter(|(_, v)| v.always_include)
+        .map(|(i, _)| *i)
+        .collect();
+    let fixed_weights: Vec<u128> = fixed_idx
+        .iter()
+        .map(|i| validators[*i].weight_bps as u128)
+        .collect();
+    let slots = MAX_DELEGATIONS_PER_DEPOSIT - fixed_idx.len();
     let others: Vec<&(usize, &ValidatorConfig)> =
         picked.iter().filter(|(_, v)| !v.always_include).collect();
-    if others.is_empty() {
-        // Only always-included validators can take stake: split it among them by weight,
-        // the rounding remainder to the first.
-        let rest = checked_sub(amount, fixed_total)?;
-        fixed[0].1 = checked_add(fixed[0].1, rest)?;
-        return Ok(fixed
-            .into_iter()
-            .map(|(i, a)| (validators[i].address.clone(), a))
-            .collect());
-    }
-    let amount = checked_sub(amount, fixed_total)?;
 
     // (config index, deficit), largest first; a stable sort keeps configuration order on ties.
-    let mut deficits: Vec<(usize, Uint128)> = others
-        .iter()
-        .map(|(i, v)| {
-            let target = after.multiply_ratio(v.weight_bps, total_weight);
-            (*i, target.saturating_sub(held(&v.address)))
-        })
-        .collect();
-    deficits.sort_by_key(|d| std::cmp::Reverse(d.1));
-    let mut chosen: Vec<(usize, Uint128)> = deficits
-        .into_iter()
-        .filter(|(_, d)| !d.is_zero())
-        .take(slots)
-        .collect();
-    if chosen.is_empty() {
-        // Every eligible validator sits exactly on target (only rounding can leave nothing
-        // underweight): weight the deposit as configured among the first few.
-        chosen = others
-            .iter()
+    let mut chosen: Vec<(usize, Uint128)> = Vec::new();
+    if !others.is_empty() {
+        let mut deficits: Vec<(usize, Uint128)> = Vec::new();
+        for (i, v) in &others {
+            let target = ov(math::weighted(
+                after.u128(),
+                v.weight_bps as u128,
+                total_weight as u128,
+            ))?;
+            deficits.push((*i, Uint128::new(target).saturating_sub(held(&v.address))));
+        }
+        deficits.sort_by_key(|d| std::cmp::Reverse(d.1));
+        chosen = deficits
+            .into_iter()
+            .filter(|(_, d)| !d.is_zero())
             .take(slots)
-            .map(|(i, v)| (*i, Uint128::from(v.weight_bps)))
             .collect();
+        if chosen.is_empty() {
+            // Every eligible validator sits exactly on target (only rounding can leave nothing
+            // underweight): weight the deposit as configured among the first few.
+            chosen = others
+                .iter()
+                .take(slots)
+                .map(|(i, v)| (*i, Uint128::from(v.weight_bps)))
+                .collect();
+        }
     }
-
-    let gap: Uint128 = chosen
+    let deficit_list: Vec<u128> = chosen.iter().map(|(_, d)| d.u128()).collect();
+    let weight_list: Vec<u128> = chosen
         .iter()
-        .try_fold(Uint128::zero(), |acc, (_, d)| checked_add(acc, *d))?;
-    let mut shares: Vec<Uint128> = if gap >= amount {
-        // Fill the gaps proportionally: nobody is pushed past their target by more than rounding.
-        chosen
-            .iter()
-            .map(|(_, d)| amount.multiply_ratio(*d, gap))
-            .collect()
-    } else {
-        // More validators are underweight than one deposit reaches: close these gaps, and spread
-        // the rest over the same validators by weight. Later deposits balance the others.
-        let rest = checked_sub(amount, gap)?;
-        let chosen_weight: u64 = chosen.iter().map(|(i, _)| validators[*i].weight_bps).sum();
-        chosen
-            .iter()
-            .map(|(i, d)| {
-                checked_add(
-                    *d,
-                    rest.multiply_ratio(validators[*i].weight_bps, chosen_weight),
-                )
-            })
-            .collect::<Result<_, ContractError>>()?
-    };
-    let dispatched = shares
+        .map(|(i, _)| validators[*i].weight_bps as u128)
+        .collect();
+    let (fixed_parts, shares) = ov(math::allocate_amounts(
+        amount.u128(),
+        total_weight as u128,
+        &fixed_weights,
+        &deficit_list,
+        &weight_list,
+    ))?;
+    let fixed: Vec<(usize, Uint128)> = fixed_idx
         .iter()
-        .try_fold(Uint128::zero(), |acc, s| checked_add(acc, *s))?;
-    // Floor rounding leaves at most one unit per chosen validator; the largest gap takes it.
-    shares[0] = checked_add(shares[0], checked_sub(amount, dispatched)?)?;
+        .zip(fixed_parts)
+        .map(|(i, a)| (*i, Uint128::new(a)))
+        .collect();
+    let shares: Vec<Uint128> = shares.into_iter().map(Uint128::new).collect();
 
     let mut out: Vec<(String, Uint128)> = fixed
         .into_iter()
@@ -612,15 +597,14 @@ pub(crate) fn claim_payout(
     batch: &UnbondBatch,
     withdrawal: &Withdrawal,
     effect: Decimal,
-) -> Uint128 {
-    if batch.claimed_count.saturating_add(1) >= batch.request_count {
-        batch.unclaimed_atom
-    } else {
-        withdrawal
-            .units()
-            .mul_floor(effect)
-            .min(batch.unclaimed_atom)
-    }
+) -> Result<Uint128, ContractError> {
+    Ok(Uint128::new(ov(math::claim_payout(
+        batch.claimed_count,
+        batch.request_count,
+        batch.unclaimed_atom.u128(),
+        withdrawal.units().u128(),
+        effect.atomics().u128(),
+    ))?))
 }
 
 pub(crate) fn next_withdrawal(
@@ -647,6 +631,11 @@ pub(crate) fn next_withdrawal(
         paid_atom: None,
         units: Some(units),
     })
+}
+
+/// A `math` result as a contract result: `None` means a product beyond `u128`.
+pub(crate) fn ov<T>(value: Option<T>) -> Result<T, ContractError> {
+    value.ok_or(ContractError::Overflow)
 }
 
 pub(crate) fn checked_add(left: Uint128, right: Uint128) -> Result<Uint128, ContractError> {

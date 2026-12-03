@@ -20,6 +20,8 @@
 //! - [`state`] — storage types and keys
 //! - `proto` — native staking/distribution wrappers and tokenfactory
 //!   `CosmosMsg::Any` builders
+//! - `math` — the arithmetic core: every value-moving formula as a pure function, the code
+//!   the Lean proofs in `formal/` are about
 //! - `helpers` — shared share-math, the reward-vesting basis, delegation
 //!   fan-out, and id/version bookkeeping
 //! - `contract` — entry points (instantiate / execute / query / reply / migrate)
@@ -34,6 +36,7 @@ mod consts;
 mod contract;
 pub mod error;
 mod helpers;
+pub mod math;
 pub mod msg;
 mod proto;
 mod rewards;

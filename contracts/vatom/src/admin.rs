@@ -95,6 +95,7 @@ pub(crate) fn execute_set_rewards_vault(
     let mut carried = Uint128::zero();
     if let Some(current) = &config.rewards_vault {
         if *current != vault {
+            RETIRED_VAULTS.save(deps.storage, current, &())?;
             carried = deps
                 .querier
                 .query_balance(current.as_str(), &config.atom_denom)?

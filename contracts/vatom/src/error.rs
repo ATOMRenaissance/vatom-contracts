@@ -58,10 +58,12 @@ pub enum ContractError {
     SlippageExceeded { actual: String, minimum: String },
     #[error("this pool has {supply} of receipt supply outstanding but was created before v0.23.0, so it carries no locked supply and cannot be upgraded in place; deploy fresh and let holders move")]
     LivePoolWithoutLockedSupply { supply: String },
-    #[error("{count} batches processed before v0.23.0 are not yet settled, and their stored arrival times use the old forecast rule; finalize them on the current code before upgrading")]
+    #[error("{count} processed batches are not yet settled and their stored arrival times cannot be shown to use the 0.23.0 format; finalize them on the current code before upgrading")]
     LegacyBatchesUnsettled { count: usize },
     #[error("{0} is the pool's own denom; only other denoms can be swept to the community pool")]
     NotAForeignDenom(String),
+    #[error("{0} is not a vault this contract was bound to before")]
+    NotARetiredVault(String),
     #[error("expected exactly one coin with denom {0}")]
     InvalidFunds(String),
     #[error("validator weights must sum to 10000 basis points")]

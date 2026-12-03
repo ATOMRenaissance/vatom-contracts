@@ -21,4 +21,8 @@ thiserror = "1.0.69"
 
 [dev-dependencies]
 # Only the `schema` example uses this; see contracts/vatom/Cargo.toml for why it is an example.
+# The example must be named `schema` in both crates: Mintscan runs `cargo schema`, the alias for
+# `run --example schema`, in each contract, and skipped the vault while it had none. Cargo warns
+# that the two examples' output names collide in the shared target directory; the warning is
+# harmless, because each is only ever run from its own crate.
 cosmwasm-schema = "2.3.3"
